@@ -6,7 +6,7 @@
 - **app**：Android 手机端（包名 `com.xw00232.watchchat.app`，方便日常调试与快速体验）；
 - **wear**：Wear OS 手表端（包名 `com.xw00232.watchchat.wear`，适配 372×430 / 326ppi 小屏）。
 
-当前版本：**1.3**（versionCode 4）
+当前版本：**1.4**（versionCode 5）
 
 ## 功能特性
 
@@ -19,6 +19,7 @@
   - 本地存储：所有对话保存在本地 Room 数据库，历史页可随时回看、继续、删除。
   - 上下文记忆：每次请求会把最近 20 条消息作为上下文一起发给模型，AI 记得你们之前聊过什么。
 - **导入 / 导出对话**：设置页「数据管理」可导出备份为 JSON 文件（**仅对话** 或 **对话 + 设置**），也可导入恢复；手机端与手表端均支持。
+- **跨设备 API Key 同步**：手机端一键把 Key 同步到手表（**局域网** UDP 发现 + HTTP 拉取，或**经典蓝牙 SPP**）；AES 加密传输 + timestamp/nonce 防重放 + JSON 校验，全程无明文。
 - **语音输入**：点击麦克风直接说话，识别结果实时回填输入框（调用系统语音识别，无需额外服务）。
 - **复制**：每条消息下方有复制按钮，一键复制到剪贴板；手机端长按消息文本也可系统选中复制。
 - **思维链支持**：正确处理 DeepSeek `deepseek-reasoner` 模型的 `reasoning_content` 字段，推理过程与正文分开展示。
@@ -87,10 +88,21 @@
 
 | 安装包 | 包名 | 适用设备 |
 | --- | --- | --- |
-| `watchchat-app-v1.3.apk` | `com.xw00232.watchchat.app` | Android 8.0+ 手机 |
-| `watchchat-wear-v1.3.apk` | `com.xw00232.watchchat.wear` | Wear OS 手表（372×430 / 326ppi） |
+| `watchchat-app-v1.4.apk` | `com.xw00232.watchchat.app` | Android 8.0+ 手机 |
+| `watchchat-wear-v1.4.apk` | `com.xw00232.watchchat.wear` | Wear OS 手表（372×430 / 326ppi） |
 
 安装后进入设置页填入 API Key 即可直接使用（默认 Base URL、模型、流式开关均已配好）。
+
+### 跨设备同步 Key 使用说明
+
+手机端与手表端无需分别填 Key，一键同步：
+
+1. 手机、手表连**同一 Wi-Fi**（局域网方案）或先在系统蓝牙里**配对手表**（蓝牙方案）；
+2. **手表端**：设置 → 跨设备同步 → 从手机同步 → 选「局域网同步」或「蓝牙同步」（局域网会启动前台服务监听约 30 秒）；
+3. **手机端**：设置 → 跨设备同步 → 同步到手表 → 选相同方式（蓝牙需选择已配对的手表设备）；
+4. 手表收到后自动解密校验并写入本地，提示「同步成功」。
+
+> 传输全程 AES 加密（两端内置预共享密钥），载荷携带 timestamp + nonce 防重放，解密后做 JSON 校验；广播仅含发现信息，不含 Key。
 
 ### 方式二：从源码构建
 
@@ -184,6 +196,7 @@ WatchChat/
 │       │   │   ├── ApiKeyCipher.kt
 │       │   │   └── SettingsRepository.kt
 │       │   └── export/              导入/导出 JSON 格式（ChatExporter.kt）
+│       ├── data/sync/              跨设备 Key 同步（AesCryptoUtil / SyncPayload / NetworkSyncStrategy / BleSppSyncStrategy）
 │       ├── speech/                  语音识别封装
 │       │   └── SpeechRecognizerHelper.kt
 │       ├── ui/                      三个 ViewModel（聊天 / 历史 / 设置）
@@ -245,10 +258,10 @@ WatchChat/
 - **手表上网络不通**：确认手表已连接 Wi-Fi / LTE；部分手表默认走蓝牙代理，需要在手表设置中关闭「通过手机连接」或连接 Wi-Fi。
 - **语音按钮无反应**：确认已授予麦克风权限；部分模拟器不支持语音识别。
 - **流式无输出**：部分接口对流式支持不完整，可在设置中关闭流式输出改为整包返回。
+- **同步失败**：局域网方案确认手机与手表连同一 Wi-Fi（部分路由器开启「AP 隔离」会阻断广播）；蓝牙方案需先在系统蓝牙中完成配对。
 
 ## 后续规划
 
-- 手表与手机数据同步（手机端配置 Key，一键推送到手表）；
 - Markdown 渲染、TTS 语音朗读回复；
 - 上下文长度可视化配置；
 - 手表端蓝牙代理模式（无 Wi-Fi 时经手机转发请求）。

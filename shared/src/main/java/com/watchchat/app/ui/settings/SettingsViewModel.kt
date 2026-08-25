@@ -12,6 +12,8 @@ import com.watchchat.app.data.repo.ConversationRepository
 import com.watchchat.app.data.settings.AppSettings
 import com.watchchat.app.data.settings.ProviderConfig
 import com.watchchat.app.data.settings.SettingsRepository
+import com.watchchat.app.data.sync.BleSppSyncStrategy
+import com.watchchat.app.data.sync.NetworkSyncStrategy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -117,5 +119,33 @@ class SettingsViewModel(
             conversationRepository.clearAll()
             onDone("已清空所有对话")
         }
+    }
+
+    // ---------- 跨设备 API Key 同步 ----------
+
+    /** 手机端：局域网同步（UDP 广播 + HTTP 拉取）。 */
+    suspend fun syncPushViaNetwork(): Result<Unit> {
+        val key = currentSyncKey() ?: return Result.failure(IllegalStateException("请先保存 API Key"))
+        return NetworkSyncStrategy().pushKeyToWatch(key)
+    }
+
+    /** 手机端：蓝牙同步（经典 SPP）。 */
+    suspend fun syncPushViaBluetooth(deviceAddress: String): Result<Unit> {
+        val key = currentSyncKey() ?: return Result.failure(IllegalStateException("请先保存 API Key"))
+        return BleSppSyncStrategy(deviceAddress).pushKeyToWatch(key)
+    }
+
+    /** 手表端：蓝牙接收（SPP 服务端）。 */
+    suspend fun syncReceiveViaBluetooth(): Result<String> = BleSppSyncStrategy().receiveKeyFromPhone()
+
+    /** 手表端：把收到的 Key 写入本地存储。 */
+    suspend fun saveSyncKey(key: String) {
+        settingsRepository.saveApiKey(key)
+    }
+
+    private suspend fun currentSyncKey(): String? {
+        val saved = settingsRepository.currentApiKey()
+        if (!saved.isNullOrBlank()) return saved
+        return null
     }
 }

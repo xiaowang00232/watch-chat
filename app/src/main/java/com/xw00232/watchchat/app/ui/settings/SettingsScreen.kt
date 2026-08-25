@@ -1,5 +1,9 @@
 package com.xw00232.watchchat.app.ui.settings
 
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
@@ -54,6 +58,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.watchchat.app.data.settings.BUILT_IN_BASE_URLS
 import com.watchchat.app.data.settings.ProviderConfig
 import com.watchchat.app.ui.settings.SettingsViewModel
@@ -94,6 +99,11 @@ fun SettingsScreen(
     var exportMenuExpanded by remember { mutableStateOf(false) }
     var exportIncludeSettings by remember { mutableStateOf(false) }
 
+    // 跨设备同步
+    var showSyncDialog by remember { mutableStateOf(false) }
+    var showBtDeviceDialog by remember { mutableStateOf(false) }
+    var pendingBtAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
@@ -117,6 +127,53 @@ fun SettingsScreen(
                     ?.bufferedReader()?.use { it.readText() }.orEmpty()
                 val msg = viewModel.importJson(text)
                 snackbarHostState.showSnackbar(msg)
+            }
+        }
+    }
+
+    // 蓝牙运行时权限（Android 12+ 需要 BLUETOOTH_CONNECT）
+    val btPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingBtAction
+        pendingBtAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            scope.launch { snackbarHostState.showSnackbar("需要蓝牙连接权限才能同步") }
+        }
+    }
+    fun requireBtPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= 31 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBtAction = action
+            btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            action()
+        }
+    }
+
+    fun startNetworkSync() {
+        scope.launch {
+            snackbarHostState.showSnackbar("正在启动局域网同步服务（30 秒内请在手表端接收）…")
+            val r = viewModel.syncPushViaNetwork()
+            r.onSuccess {
+                snackbarHostState.showSnackbar("同步服务已结束")
+            }.onFailure {
+                snackbarHostState.showSnackbar("同步失败：${it.message}")
+            }
+        }
+    }
+
+    fun startBtSync(address: String) {
+        scope.launch {
+            val r = viewModel.syncPushViaBluetooth(address)
+            r.onSuccess {
+                snackbarHostState.showSnackbar("已发送，等待手表写入")
+            }.onFailure {
+                snackbarHostState.showSnackbar("同步失败：${it.message}")
             }
         }
     }
@@ -425,6 +482,13 @@ fun SettingsScreen(
             ) { Text("导入对话") }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
+            SectionTitle("跨设备同步")
+            TextButton(
+                onClick = { showSyncDialog = true },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("同步到手表") }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
             TextButton(
                 onClick = { showClearDialog = true },
                 modifier = Modifier.fillMaxWidth(),
@@ -434,6 +498,68 @@ fun SettingsScreen(
             ) { Text("清空所有对话") }
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    if (showSyncDialog) {
+        AlertDialog(
+            onDismissRequest = { showSyncDialog = false },
+            title = { Text("同步到手表") },
+            text = {
+                Column {
+                    TextButton(
+                        onClick = {
+                            showSyncDialog = false
+                            startNetworkSync()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("局域网同步（同一 Wi-Fi）") }
+                    TextButton(
+                        onClick = {
+                            showSyncDialog = false
+                            requireBtPermission { showBtDeviceDialog = true }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("蓝牙同步") }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showSyncDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showBtDeviceDialog) {
+        val adapter = remember { runCatching { BluetoothAdapter.getDefaultAdapter() }.getOrNull() }
+        val devices = runCatching { adapter?.bondedDevices?.toList().orEmpty() }.getOrDefault(emptyList())
+        AlertDialog(
+            onDismissRequest = { showBtDeviceDialog = false },
+            title = { Text("选择手表设备") },
+            text = {
+                Column {
+                    if (devices.isEmpty()) {
+                        Text(
+                            "没有已配对的蓝牙设备，请先在系统蓝牙设置中配对手表",
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    } else {
+                        devices.forEach { device ->
+                            TextButton(
+                                onClick = {
+                                    showBtDeviceDialog = false
+                                    startBtSync(device.address)
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text(device.name ?: device.address) }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showBtDeviceDialog = false }) { Text("取消") }
+            }
+        )
     }
 
     if (editingModel != null) {

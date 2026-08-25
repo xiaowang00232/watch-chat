@@ -1,5 +1,8 @@
 package com.xw00232.watchchat.wear.ui.settings
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,9 +56,11 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.watchchat.app.data.settings.BUILT_IN_BASE_URLS
 import com.watchchat.app.data.settings.ProviderConfig
 import com.watchchat.app.ui.settings.SettingsViewModel
+import com.xw00232.watchchat.wear.sync.KeySyncService
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -90,7 +95,44 @@ fun WearSettingsScreen(
     var exportMenuExpanded by remember { mutableStateOf(false) }
     var exportIncludeSettings by remember { mutableStateOf(false) }
 
+    // 跨设备同步
+    var showSyncDialog by remember { mutableStateOf(false) }
+    var pendingBtAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+
+    // 蓝牙运行时权限（Android 12+ 需要 BLUETOOTH_CONNECT）
+    val btPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingBtAction
+        pendingBtAction = null
+        if (granted) action?.invoke() else toast("需要蓝牙连接权限才能同步")
+    }
+    fun requireBtPermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= 31 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingBtAction = action
+            btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            action()
+        }
+    }
+
+    fun receiveViaBluetooth() {
+        scope.launch {
+            toast("正在等待手机连接…")
+            val r = viewModel.syncReceiveViaBluetooth()
+            r.onSuccess { key ->
+                viewModel.saveSyncKey(key)
+                toast("同步成功，Key 已写入")
+            }.onFailure {
+                toast("同步失败：${it.message}")
+            }
+        }
+    }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -129,6 +171,13 @@ fun WearSettingsScreen(
         resumeLastConversation = settings.resumeLastConversation
         providers = settings.providers
         ready = true
+    }
+
+    // 监听前台同步服务结果
+    LaunchedEffect(Unit) {
+        KeySyncService.result.collect { res ->
+            res?.let { (ok, msg) -> toast(if (ok) msg else "同步失败：$msg") }
+        }
     }
 
     Box(
@@ -388,6 +437,17 @@ fun WearSettingsScreen(
             }
 
             Spacer(Modifier.height(6.dp))
+            WearSectionLabel("跨设备同步")
+            Button(
+                onClick = { showSyncDialog = true },
+                modifier = Modifier.fillMaxWidth().height(28.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFF232A33),
+                    contentColor = Color.White
+                )
+            ) { Text("从手机同步", fontSize = 10.sp) }
+
+            Spacer(Modifier.height(6.dp))
             WearSectionLabel("数据管理")
             Button(
                 onClick = { exportMenuExpanded = true },
@@ -484,6 +544,37 @@ fun WearSettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { editingModel = null }) {
+                    Text("取消", color = Color(0xFF9AA0A6), fontSize = 11.sp)
+                }
+            }
+        )
+    }
+
+    if (showSyncDialog) {
+        AlertDialog(
+            containerColor = Color(0xFF1F232B),
+            onDismissRequest = { showSyncDialog = false },
+            title = { Text("从手机同步", color = Color.White, fontSize = 13.sp) },
+            text = {
+                Column {
+                    TextButton(onClick = {
+                        showSyncDialog = false
+                        KeySyncService.start(context)
+                        toast("正在监听（30 秒内请在手机上点击同步）")
+                    }) {
+                        Text("局域网同步（同一 Wi-Fi）", color = Color.White, fontSize = 11.sp)
+                    }
+                    TextButton(onClick = {
+                        showSyncDialog = false
+                        requireBtPermission { receiveViaBluetooth() }
+                    }) {
+                        Text("蓝牙同步", color = Color.White, fontSize = 11.sp)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showSyncDialog = false }) {
                     Text("取消", color = Color(0xFF9AA0A6), fontSize = 11.sp)
                 }
             }
