@@ -10,6 +10,7 @@ import com.watchchat.app.data.remote.ChatRequest
 import com.watchchat.app.data.remote.OpenAiService
 import com.watchchat.app.data.repo.ConversationRepository
 import com.watchchat.app.data.settings.AppSettings
+import com.watchchat.app.data.settings.BUILT_IN_BASE_URLS
 import com.watchchat.app.data.settings.ProviderConfig
 import com.watchchat.app.data.settings.SettingsRepository
 import com.watchchat.app.data.sync.BleSppSyncStrategy
@@ -65,14 +66,23 @@ class SettingsViewModel(
             return@withContext "导入失败：文件格式错误或版本不支持"
         }
         val count = conversationRepository.importConversations(data.conversations)
-        data.settings?.let { settingsRepository.importSettings(it) }
-        if (data.settings != null) {
+        val skipped = data.settings?.let { settingsRepository.importSettings(it) } ?: 0
+        val base = if (data.settings != null) {
             "已导入 $count 个对话及设置"
         } else {
             "已导入 $count 个对话"
         }
+        if (skipped > 0) {
+            "$base；$skipped 个 Key 无法在本机解密，已保留原配置，请重新填写"
+        } else {
+            base
+        }
     }
 
+    /**
+     * 测试连接：与发消息使用同一套解析顺序（每模型配置 → 内置地址 → 全局默认），
+     * 且**不写入任何设置**（旧实现会把测试用的 Key 存成全局 Key）。
+     */
     fun testConnection(
         apiKey: String,
         baseUrl: String,
@@ -82,12 +92,21 @@ class SettingsViewModel(
         viewModelScope.launch {
             onDone("正在测试…")
             try {
-                // 先保存 Key，保证测试用的是当前输入
-                settingsRepository.saveApiKey(apiKey)
-                val api = OpenAiService.create(baseUrl.trim().trimEnd('/'))
-                val key = settingsRepository.currentApiKey().orEmpty()
+                val settings = settingsRepository.currentSettings()
+                val provider = settings.providers[selectedModel]
+                val resolvedBaseUrl = provider?.baseUrl?.takeIf { it.isNotBlank() }
+                    ?: BUILT_IN_BASE_URLS[selectedModel]
+                    ?: baseUrl.trim().trimEnd('/')
+                val resolvedKey = apiKey.trim().takeIf { it.isNotBlank() }
+                    ?: provider?.apiKey?.takeIf { it.isNotBlank() }
+                    ?: settingsRepository.currentApiKey().orEmpty()
+                if (resolvedKey.isBlank()) {
+                    onDone("请先填写 API Key")
+                    return@launch
+                }
+                val api = OpenAiService.create(resolvedBaseUrl.trimEnd('/'))
                 val response = api.chat(
-                    "Bearer $key",
+                    "Bearer $resolvedKey",
                     "application/json",
                     ChatRequest(
                         model = selectedModel,
@@ -97,7 +116,7 @@ class SettingsViewModel(
                 )
                 if (!response.isSuccessful) {
                     val raw = response.errorBody()?.string().orEmpty()
-                    onDone("连接失败：HTTP ${response.code()} ${raw.take(200)}")
+                    onDone("连接失败：HTTP ${response.code()} ${raw.take(200)}（$resolvedBaseUrl · $selectedModel）")
                 } else {
                     val body = response.body()
                     val apiError = body?.error
@@ -105,7 +124,11 @@ class SettingsViewModel(
                         onDone("连接失败：${apiError.message ?: apiError.type ?: "未知错误"}")
                     } else {
                         val reply = body?.choices?.firstOrNull()?.message?.content.orEmpty()
-                        onDone(if (reply.isNotBlank()) "连接成功，模型已回复" else "连接成功（模型未返回内容）")
+                        val suffix = "（$resolvedBaseUrl · $selectedModel）"
+                        onDone(
+                            if (reply.isNotBlank()) "连接成功，模型已回复$suffix"
+                            else "连接成功（模型未返回内容）$suffix"
+                        )
                     }
                 }
             } catch (e: Exception) {

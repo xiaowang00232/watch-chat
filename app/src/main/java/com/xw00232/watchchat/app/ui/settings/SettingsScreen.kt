@@ -62,10 +62,15 @@ import androidx.core.content.ContextCompat
 import com.watchchat.app.data.settings.BUILT_IN_BASE_URLS
 import com.watchchat.app.data.settings.ProviderConfig
 import com.watchchat.app.ui.settings.SettingsViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** 导入备份的大小上限：与 SettingsViewModel 的提示保持一致的 20MB。 */
+private const val MAX_IMPORT_BYTES = 20 * 1024 * 1024
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,6 +99,7 @@ fun SettingsScreen(
     var editingModel by remember { mutableStateOf<String?>(null) }
     var editBaseUrl by remember { mutableStateOf("") }
     var editApiKey by remember { mutableStateOf("") }
+    var showEditKey by remember { mutableStateOf(false) }
 
     // 导出/导入
     var exportMenuExpanded by remember { mutableStateOf(false) }
@@ -110,10 +116,15 @@ fun SettingsScreen(
         if (uri != null) {
             scope.launch {
                 val json = viewModel.exportJson(exportIncludeSettings)
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
+                // 写文件放到 IO 线程：云盘 URI 的写入可能耗时几秒，主线程会 ANR
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        } ?: error("无法打开输出流")
+                    }.isSuccess
                 }
-                snackbarHostState.showSnackbar("已导出备份文件")
+                snackbarHostState.showSnackbar(if (ok) "已导出备份文件" else "导出失败：无法写入文件")
             }
         }
     }
@@ -123,10 +134,21 @@ fun SettingsScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val text = context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
-                val msg = viewModel.importJson(text)
-                snackbarHostState.showSnackbar(msg)
+                // 读文件同样在 IO 线程，并限制大小，避免超大文件 OOM
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            val bytes = input.readBytes()
+                            if (bytes.size > MAX_IMPORT_BYTES) null else String(bytes, Charsets.UTF_8)
+                        }
+                    }.getOrNull()
+                }
+                if (text == null) {
+                    snackbarHostState.showSnackbar("导入失败：文件过大（>20MB）或无法读取")
+                } else {
+                    val msg = viewModel.importJson(text)
+                    snackbarHostState.showSnackbar(msg)
+                }
             }
         }
     }
@@ -157,7 +179,7 @@ fun SettingsScreen(
 
     fun startNetworkSync() {
         scope.launch {
-            snackbarHostState.showSnackbar("正在启动局域网同步服务（30 秒内请在手表端接收）…")
+            snackbarHostState.showSnackbar("正在启动局域网同步服务（40 秒内请在手表端接收）…")
             val r = viewModel.syncPushViaNetwork()
             r.onSuccess {
                 snackbarHostState.showSnackbar("同步服务已结束")
@@ -583,7 +605,21 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         label = { Text("API Key（可选）") },
                         placeholder = { Text("留空使用默认 Key") },
-                        singleLine = true
+                        singleLine = true,
+                        // 与默认 Key 输入框一致：默认隐藏，可切换显示
+                        visualTransformation = if (showEditKey) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showEditKey = !showEditKey }) {
+                                Icon(
+                                    if (showEditKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = if (showEditKey) "隐藏 Key" else "显示 Key"
+                                )
+                            }
+                        }
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(

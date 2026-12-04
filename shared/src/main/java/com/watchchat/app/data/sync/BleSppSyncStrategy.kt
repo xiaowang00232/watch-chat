@@ -2,6 +2,7 @@
 package com.watchchat.app.data.sync
 
 import android.bluetooth.BluetoothAdapter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -25,7 +26,7 @@ class BleSppSyncStrategy(
 ) : KeySyncStrategy {
 
     override suspend fun pushKeyToWatch(apiKey: String): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             check(apiKey.isNotBlank()) { "API Key 为空" }
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: error("设备不支持蓝牙")
             val device = deviceAddress?.let { adapter.getRemoteDevice(it) }
@@ -40,14 +41,19 @@ class BleSppSyncStrategy(
             } finally {
                 runCatching { socket.close() }
             }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     override suspend fun receiveKeyFromPhone(): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: error("设备不支持蓝牙")
             val server = adapter.listenUsingRfcommWithServiceRecord("WatchChatSync", SPP_UUID)
-            try {
+            val key = try {
                 val socket = server.accept(30_000) ?: error("等待手机连接超时")
                 socket.use { it ->
                     val bytes = readLengthPrefixed(it.inputStream)
@@ -56,6 +62,11 @@ class BleSppSyncStrategy(
             } finally {
                 runCatching { server.close() }
             }
+            Result.success(key)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 

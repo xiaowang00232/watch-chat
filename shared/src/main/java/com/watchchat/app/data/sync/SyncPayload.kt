@@ -10,7 +10,7 @@ import kotlin.math.abs
 
 /**
  * 同步载荷信封：AES 加密前/解密后必须是该 JSON 结构。
- * 携带 timestamp 与 nonce 用于防重放：接收端校验时间戳在有效期内（默认 5 秒）。
+ * 携带 timestamp 与 nonce 用于防重放：接收端校验时间戳在有效期内（默认 60 秒）。
  */
 @Serializable
 data class SyncEnvelope(
@@ -30,7 +30,11 @@ data class SyncBroadcast(
 
 object SyncPayload {
 
-    const val MAX_AGE_MS = 5_000L
+    /**
+     * 载荷有效期。放宽到 60 秒：手表的时钟偏差 + 广播重播窗口都要容得下；
+     * 重放风险由「nonce 一次性 + 服务端 60 秒生命周期」约束。
+     */
+    const val MAX_AGE_MS = 60_000L
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -49,7 +53,7 @@ object SyncPayload {
 
     /**
      * 解密并校验：
-     * 1. AES 解密；2. JSON 格式校验；3. timestamp 在 5 秒内；4. nonce 匹配（可选）；5. apiKey 非空。
+     * 1. AES 解密；2. JSON 格式校验；3. timestamp 在有效期内；4. nonce 匹配（可选）；5. apiKey 非空。
      */
     fun decryptAndValidate(cipher: String, expectedNonce: String? = null): Result<String> = runCatching {
         val plain = AesCryptoUtil.decrypt(cipher)

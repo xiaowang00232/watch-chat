@@ -7,6 +7,7 @@ import com.watchchat.app.data.local.MessageEntity
 import com.watchchat.app.data.repo.ChatRepository
 import com.watchchat.app.data.repo.ConversationRepository
 import com.watchchat.app.data.settings.SettingsRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,12 +49,21 @@ class ChatViewModel(
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
 
     private var messagesJob: Job? = null
+    private var conversationJob: Job? = null
 
     init {
         viewModelScope.launch {
             settingsRepository.settingsFlow.collect { settings ->
-                _uiState.update {
-                    it.copy(models = settings.models, selectedModel = settings.selectedModel)
+                _uiState.update { state ->
+                    // 已有会话时，模型以会话为准；全局默认只用于新建会话
+                    state.copy(
+                        models = settings.models,
+                        selectedModel = if (state.conversationId == null) {
+                            settings.selectedModel
+                        } else {
+                            state.selectedModel
+                        }
+                    )
                 }
             }
         }
@@ -92,40 +102,86 @@ class ChatViewModel(
 
         viewModelScope.launch {
             _uiState.update { it.copy(input = "", error = null) }
+            var conversationId: Long? = null
             try {
-                var conversationId = _uiState.value.conversationId
-                if (conversationId == null) {
-                    val title = text.take(24)
-                    conversationId = conversationRepository.createConversation(title = title, model = model)
-                    _uiState.update { it.copy(conversationId = conversationId, title = title) }
-                    observeMessages(conversationId)
+                conversationId = ensureConversation(text, model)
+                val cid = conversationId
+
+                _uiState.update {
+                    it.copy(isStreaming = true, streamingText = "", streamingMessageId = null)
                 }
 
-                _uiState.update { it.copy(isStreaming = true, streamingText = "", streamingMessageId = null) }
-                chatRepository.streamAssistantReply(conversationId, text).collect { delta ->
-                    _uiState.update {
-                        it.copy(streamingText = (it.streamingText ?: "") + delta)
-                    }
+                // display 用于打字机展示（含思维链），content 只累计正文并落库
+                val display = StringBuilder()
+                val content = StringBuilder()
+                chatRepository.streamAssistantReply(cid, model, text).collect { delta ->
+                    display.append(delta.text)
+                    if (!delta.reasoning) content.append(delta.text)
+                    _uiState.update { it.copy(streamingText = display.toString()) }
                 }
-                // 流结束：AI 回复落库，但保留 streamingText，
-                // 等 UI 打字动画播完（onStreamingFinished）再切换到正式消息
-                val finalText = (_uiState.value.streamingText ?: "").ifBlank { "(无回复内容)" }
-                val savedId = conversationRepository.addMessage(
-                    conversationId, ChatRepository.ROLE_ASSISTANT, finalText
-                )
-                conversationRepository.touch(conversationId)
-                _uiState.update { it.copy(isStreaming = false, streamingMessageId = savedId) }
+
+                finishStreaming(cid, content.toString(), display.toString())
+            } catch (e: CancellationException) {
+                // 页面销毁/主动取消：不要当成"回复失败"处理，也不要吞掉取消语义
+                throw e
             } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isStreaming = false,
-                        streamingText = null,
-                        streamingMessageId = null,
-                        error = friendlyMessage(e)
+                // 已生成的内容不能丢：先落库再报错，用户可以看到并复制
+                val partial = _uiState.value.streamingText.orEmpty().trim()
+                if (conversationId != null && partial.isNotBlank()) {
+                    val savedId = conversationRepository.addMessage(
+                        conversationId, ChatRepository.ROLE_ASSISTANT, partial
                     )
+                    conversationRepository.touch(conversationId)
+                    _uiState.update {
+                        it.copy(
+                            isStreaming = false,
+                            streamingMessageId = savedId,
+                            error = "回复中断：${friendlyMessage(e)}"
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isStreaming = false,
+                            streamingText = null,
+                            streamingMessageId = null,
+                            error = friendlyMessage(e)
+                        )
+                    }
                 }
             }
         }
+    }
+
+    /** 返回当前会话 id；没有会话时新建（标题去掉换行）并开始观察消息。 */
+    private suspend fun ensureConversation(text: String, model: String): Long {
+        _uiState.value.conversationId?.let { return it }
+        val title = text.replace('\n', ' ').trim().take(24)
+        val id = conversationRepository.createConversation(title = title, model = model)
+        _uiState.update { it.copy(conversationId = id, title = title) }
+        observeMessages(id)
+        return id
+    }
+
+    /** 流正常结束：只把正文落库；正文为空则提示，不落占位符。 */
+    private suspend fun finishStreaming(conversationId: Long, content: String, display: String) {
+        val finalText = content.ifBlank { display }.trim()
+        if (finalText.isBlank()) {
+            _uiState.update {
+                it.copy(
+                    isStreaming = false,
+                    streamingText = null,
+                    streamingMessageId = null,
+                    error = "模型没有返回内容，请重试"
+                )
+            }
+            return
+        }
+        val savedId = conversationRepository.addMessage(
+            conversationId, ChatRepository.ROLE_ASSISTANT, finalText
+        )
+        conversationRepository.touch(conversationId)
+        _uiState.update { it.copy(isStreaming = false, streamingMessageId = savedId) }
     }
 
     /** UI 打字动画播完时调用，切走流式气泡、显示正式消息。 */
@@ -133,10 +189,18 @@ class ChatViewModel(
         _uiState.update { it.copy(streamingText = null, streamingMessageId = null) }
     }
 
+    /**
+     * 切换模型：会话内切换只改该会话，不影响全局默认；
+     * 没有会话时（新对话页）才写全局默认，供下一个新会话继承。
+     */
     fun onModelSelect(model: String) {
         viewModelScope.launch {
-            settingsRepository.setSelectedModel(model)
-            _uiState.value.conversationId?.let { conversationRepository.updateModel(it, model) }
+            val conversationId = _uiState.value.conversationId
+            if (conversationId == null) {
+                settingsRepository.setSelectedModel(model)
+            } else {
+                conversationRepository.updateModel(conversationId, model)
+            }
             _uiState.update { it.copy(selectedModel = model) }
         }
     }
@@ -146,7 +210,8 @@ class ChatViewModel(
     }
 
     private fun attachConversation(conversationId: Long) {
-        viewModelScope.launch {
+        conversationJob?.cancel()
+        conversationJob = viewModelScope.launch {
             conversationRepository.observeConversation(conversationId).collect { conversation ->
                 if (conversation != null) {
                     _uiState.update {
@@ -175,6 +240,7 @@ class ChatViewModel(
             message.contains("404") -> "接口地址错误，请检查 Base URL（例如 https://api.openai.com/v1）"
             message.contains("429") -> "请求过于频繁或额度不足"
             message.contains("timeout") -> "请求超时，请检查网络"
+            message.contains("cleartext") -> "明文 HTTP 被系统拦截，请改用 HTTPS 地址"
             message.contains("failed to connect") || message.contains("unable to resolve host") ->
                 "网络连接失败，请检查网络"
             message.contains("400") -> "请求参数有误：${e.message}"

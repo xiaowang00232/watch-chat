@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -54,6 +56,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -61,10 +65,15 @@ import com.watchchat.app.data.settings.BUILT_IN_BASE_URLS
 import com.watchchat.app.data.settings.ProviderConfig
 import com.watchchat.app.ui.settings.SettingsViewModel
 import com.xw00232.watchchat.wear.sync.KeySyncService
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/** 导入备份大小上限（20MB）。 */
+private const val MAX_IMPORT_BYTES = 20 * 1024 * 1024
 
 @Composable
 fun WearSettingsScreen(
@@ -90,6 +99,7 @@ fun WearSettingsScreen(
     var editingModel by remember { mutableStateOf<String?>(null) }
     var editBaseUrl by remember { mutableStateOf("") }
     var editApiKey by remember { mutableStateOf("") }
+    var showEditKey by remember { mutableStateOf(false) }
 
     // 导出/导入
     var exportMenuExpanded by remember { mutableStateOf(false) }
@@ -140,10 +150,15 @@ fun WearSettingsScreen(
         if (uri != null) {
             scope.launch {
                 val json = viewModel.exportJson(exportIncludeSettings)
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
+                // 手表上主线程写云盘文件很容易 ANR，统一放到 IO
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        } ?: error("无法打开输出流")
+                    }.isSuccess
                 }
-                toast("已导出备份")
+                toast(if (ok) "已导出备份" else "导出失败：无法写入文件")
             }
         }
     }
@@ -153,9 +168,19 @@ fun WearSettingsScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val text = context.contentResolver.openInputStream(uri)
-                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
-                toast(viewModel.importJson(text))
+                val text = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            val bytes = input.readBytes()
+                            if (bytes.size > MAX_IMPORT_BYTES) null else String(bytes, Charsets.UTF_8)
+                        }
+                    }.getOrNull()
+                }
+                if (text == null) {
+                    toast("导入失败：文件过大或无法读取")
+                } else {
+                    toast(viewModel.importJson(text))
+                }
             }
         }
     }
@@ -176,7 +201,11 @@ fun WearSettingsScreen(
     // 监听前台同步服务结果
     LaunchedEffect(Unit) {
         KeySyncService.result.collect { res ->
-            res?.let { (ok, msg) -> toast(if (ok) msg else "同步失败：$msg") }
+            res?.let { (ok, msg) ->
+                toast(if (ok) msg else "同步失败：$msg")
+                // 消费后清空，避免再次进入设置页重复弹上次的结果
+                KeySyncService.result.value = null
+            }
         }
     }
 
@@ -522,6 +551,22 @@ fun WearSettingsScreen(
                         label = { Text("API Key（可选）", fontSize = 10.sp, color = Color(0xFF9AA0A6)) },
                         placeholder = { Text("留空用默认 Key", fontSize = 10.sp, color = Color(0xFF6F767E)) },
                         textStyle = TextStyle(color = Color.White, fontSize = 11.sp),
+                        // 默认隐藏 Key，避免旁人直接看到 sk-...
+                        visualTransformation = if (showEditKey) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showEditKey = !showEditKey }) {
+                                Icon(
+                                    if (showEditKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = "显示/隐藏 Key",
+                                    tint = Color(0xFF9AA0A6),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        },
                         colors = wearTfColors()
                     )
                 }
@@ -560,7 +605,7 @@ fun WearSettingsScreen(
                     TextButton(onClick = {
                         showSyncDialog = false
                         KeySyncService.start(context)
-                        toast("正在监听（30 秒内请在手机上点击同步）")
+                        toast("正在监听（45 秒内请在手机上点击同步）")
                     }) {
                         Text("局域网同步（同一 Wi-Fi）", color = Color.White, fontSize = 11.sp)
                     }

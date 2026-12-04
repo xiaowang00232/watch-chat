@@ -12,7 +12,8 @@ class AppContainer(context: Context) {
 
     val conversationRepository = ConversationRepository(
         database.conversationDao(),
-        database.messageDao()
+        database.messageDao(),
+        database
     )
     val settingsRepository = SettingsRepository(context)
     val chatRepository = ChatRepository(conversationRepository, settingsRepository)

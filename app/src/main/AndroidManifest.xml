@@ -15,9 +15,15 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
 
     <!-- 关闭备份，避免 API Key 等敏感配置随云备份泄露 -->
+    <!--
+        usesCleartextTraffic：targetSdk 35 默认禁止明文 HTTP，
+        而局域网 Key 同步（http://<局域网IP>:8080）和自建 Ollama（http://<电脑IP>:11434）
+        都必须是明文 HTTP，否则会抛 CLEARTEXT communication not permitted。
+    -->
     <application
         android:name=".WatchChatApp"
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

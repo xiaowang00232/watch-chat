@@ -208,8 +208,11 @@ fun WearChatScreen(
         val hasStreaming = streamingText != null
 
         // 就近自动滚动：仅当接近底部时用即时滚动（无动画）跟随新消息，
-        // 避免流式期间持续动画滚动导致手表卡顿，也不打断向上翻阅历史
-        LaunchedEffect(messages.size, streamingText) {
+        // 避免流式期间持续动画滚动导致手表卡顿，也不打断向上翻阅历史。
+        // key 用「字符数 / 32」做桶：每个 token 都重启 effect 会让 delay(50) 永远等不到，
+        // 反而完全不跟随；按桶节流后既跟得上又不卡。
+        val streamingChars = streamingText?.length ?: 0
+        LaunchedEffect(messages.size, hasStreaming, streamingChars / 32) {
             val count = messages.size + if (hasStreaming) 1 else 0
             if (count == 0) return@LaunchedEffect
             delay(50)

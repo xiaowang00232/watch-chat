@@ -19,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 手表端：局域网同步前台服务。
@@ -31,8 +32,11 @@ class KeySyncService : Service() {
         private const val CHANNEL_ID = "key_sync"
         private const val NOTIFICATION_ID = 1
 
-        /** (是否成功, 提示文本)。每次启动前重置为 null。 */
+        /** (是否成功, 提示文本)。每次真正启动监听前重置为 null。 */
         val result = MutableStateFlow<Pair<Boolean, String>?>(null)
+
+        /** 防止重复点击「局域网同步」时起第二个监听实例（UDP 8888 会端口占用）。 */
+        private val running = AtomicBoolean(false)
 
         fun start(context: Context) {
             val intent = Intent(context, KeySyncService::class.java)
@@ -49,16 +53,22 @@ class KeySyncService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat()
+        // 已有监听在进行：直接复用那次的结果，不再起第二个 socket
+        if (!running.compareAndSet(false, true)) return START_NOT_STICKY
         result.value = null
         scope.launch {
-            val outcome = NetworkSyncStrategy().receiveKeyFromPhone()
-            outcome.onSuccess { key ->
-                SettingsRepository(this@KeySyncService).saveApiKey(key)
-                result.value = true to "同步成功，Key 已写入"
-            }.onFailure {
-                result.value = false to (it.message ?: "同步失败")
+            try {
+                val outcome = NetworkSyncStrategy().receiveKeyFromPhone()
+                outcome.onSuccess { key ->
+                    SettingsRepository(this@KeySyncService).saveApiKey(key)
+                    result.value = true to "同步成功，Key 已写入"
+                }.onFailure {
+                    result.value = false to (it.message ?: "同步失败")
+                }
+            } finally {
+                running.set(false)
+                stopSelf()
             }
-            stopSelf()
         }
         return START_NOT_STICKY
     }

@@ -271,7 +271,9 @@ fun ChatScreen(
         val streamingText = uiState.streamingText
         val hasStreaming = streamingText != null
 
-        LaunchedEffect(messages.size, streamingText) {
+        // 按「字符数 / 32」分桶触发，避免每个 token 都重启滚动动画互相打断
+        val streamingChars = streamingText?.length ?: 0
+        LaunchedEffect(messages.size, hasStreaming, streamingChars / 32) {
             val count = messages.size + if (hasStreaming) 1 else 0
             if (count > 0) listState.animateScrollToItem(count - 1)
         }

@@ -9,8 +9,10 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.watchchat.app.data.export.ExportSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
@@ -86,6 +88,10 @@ class SettingsRepository(private val context: Context) {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    /**
+     * 设置流。`flowOn(IO)`：每模型 Key 的 Keystore 解密不要在收集者（主线程）执行，
+     * 否则配置了十来个模型时每次设置变化都会卡几十毫秒。
+     */
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
         AppSettings(
             baseUrl = prefs[Keys.BASE_URL] ?: DEFAULT_BASE_URL,
@@ -100,11 +106,11 @@ class SettingsRepository(private val context: Context) {
             resumeLastConversation = prefs[Keys.RESUME_LAST_CONVERSATION] ?: true,
             providers = decodeProviders(prefs[Keys.PROVIDERS])
         )
-    }
+    }.flowOn(Dispatchers.IO)
 
     val apiKeyFlow: Flow<String?> = context.dataStore.data.map { prefs ->
         prefs[Keys.API_KEY]?.let { ApiKeyCipher.decrypt(it) }
-    }
+    }.flowOn(Dispatchers.IO)
 
     suspend fun currentSettings(): AppSettings = settingsFlow.first()
 
@@ -161,8 +167,15 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
-    /** 导入设置；文件中的 Key 已是加密值，原样写回（仅同设备可解密）。 */
-    suspend fun importSettings(s: ExportSettings) {
+    /**
+     * 导入设置。
+     *
+     * Key 字段在备份里是**导出设备**的 Keystore 密文，本机通常解不开。
+     * 因此逐个尝试解密：能解开才覆盖本机值，解不开就保留本机原值，
+     * 并返回「无法解密、已保留原配置」的 Key 数量，供 UI 明确提示。
+     */
+    suspend fun importSettings(s: ExportSettings): Int {
+        var undecryptable = 0
         context.dataStore.edit { prefs ->
             prefs[Keys.BASE_URL] = s.baseUrl.trim().trimEnd('/')
             prefs[Keys.SELECTED_MODEL] = s.selectedModel
@@ -170,9 +183,32 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.SYSTEM_PROMPT] = s.systemPrompt.trim()
             prefs[Keys.STREAM_ENABLED] = s.streamEnabled
             prefs[Keys.RESUME_LAST_CONVERSATION] = s.resumeLastConversation
-            s.apiKeyEncrypted?.let { prefs[Keys.API_KEY] = it }
-            prefs[Keys.PROVIDERS] = json.encodeToString(s.providers)
+
+            s.apiKeyEncrypted?.let { incoming ->
+                if (ApiKeyCipher.decrypt(incoming) != null) {
+                    prefs[Keys.API_KEY] = incoming
+                } else {
+                    undecryptable++
+                }
+            }
+
+            // 每模型 Key：直接在同一份「密文 JSON」上合并，避免明文往返
+            val currentRaw = prefs[Keys.PROVIDERS]
+                ?.let { raw -> runCatching { json.decodeFromString<Map<String, ProviderConfig>>(raw) }.getOrNull() }
+                .orEmpty()
+            val merged = s.providers.mapValues { (model, incoming) ->
+                when {
+                    incoming.apiKey.isBlank() -> incoming
+                    ApiKeyCipher.decrypt(incoming.apiKey) != null -> incoming
+                    else -> {
+                        undecryptable++
+                        currentRaw[model] ?: incoming.copy(apiKey = "")
+                    }
+                }
+            }
+            prefs[Keys.PROVIDERS] = json.encodeToString(merged)
         }
+        return undecryptable
     }
 
     private fun decodeProviders(raw: String?): Map<String, ProviderConfig> {

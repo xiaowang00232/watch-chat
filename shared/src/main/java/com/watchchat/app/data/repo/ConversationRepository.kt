@@ -3,15 +3,18 @@ package com.watchchat.app.data.repo
 
 import com.watchchat.app.data.export.ExportConversation
 import com.watchchat.app.data.export.ExportMessage
+import com.watchchat.app.data.local.AppDatabase
 import com.watchchat.app.data.local.ConversationDao
 import com.watchchat.app.data.local.ConversationEntity
 import com.watchchat.app.data.local.MessageDao
 import com.watchchat.app.data.local.MessageEntity
+import androidx.room.withTransaction
 import kotlinx.coroutines.flow.Flow
 
 class ConversationRepository(
     private val conversationDao: ConversationDao,
-    private val messageDao: MessageDao
+    private val messageDao: MessageDao,
+    private val database: AppDatabase
 ) {
     fun observeConversations(): Flow<List<ConversationEntity>> = conversationDao.observeAll()
 
@@ -64,26 +67,29 @@ class ConversationRepository(
             )
         }
 
-    /** 批量导入对话（追加到现有数据），返回导入的对话数。 */
+    /** 批量导入对话（追加到现有数据），返回导入的对话数。整批在同一个事务里，失败不会留半份数据。 */
     suspend fun importConversations(list: List<ExportConversation>): Int {
-        list.forEach { conv ->
-            val id = conversationDao.insert(
-                ConversationEntity(
-                    title = conv.title,
-                    model = conv.model,
-                    createdAt = conv.createdAt,
-                    updatedAt = conv.updatedAt
-                )
-            )
-            conv.messages.forEach { msg ->
-                messageDao.insert(
-                    MessageEntity(
-                        conversationId = id,
-                        role = msg.role,
-                        content = msg.content,
-                        createdAt = msg.createdAt
+        if (list.isEmpty()) return 0
+        database.withTransaction {
+            list.forEach { conv ->
+                val id = conversationDao.insert(
+                    ConversationEntity(
+                        title = conv.title,
+                        model = conv.model,
+                        createdAt = conv.createdAt,
+                        updatedAt = conv.updatedAt
                     )
                 )
+                conv.messages.forEach { msg ->
+                    messageDao.insert(
+                        MessageEntity(
+                            conversationId = id,
+                            role = msg.role,
+                            content = msg.content,
+                            createdAt = msg.createdAt
+                        )
+                    )
+                }
             }
         }
         return list.size

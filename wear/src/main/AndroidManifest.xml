@@ -19,9 +19,14 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!--
+        usesCleartextTraffic：targetSdk 35 默认禁止明文 HTTP，
+        局域网 Key 同步需要访问 http://<手机局域网IP>:8080，必须放开。
+    -->
     <application
         android:name=".WearWatchChatApp"
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
